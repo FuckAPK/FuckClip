@@ -9,6 +9,8 @@ import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -48,28 +50,54 @@ import org.lyaaz.ui.SettingsSearchField
 import org.lyaaz.ui.SwitchPreferenceItem
 import org.lyaaz.ui.theme.AppTheme as Theme
 
-class SettingsActivity : ComponentActivity(), XposedServiceHelper.OnServiceListener {
+private object XposedServiceHolder : XposedServiceHelper.OnServiceListener {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var registered = false
 
-    companion object {
-        private var mService: XposedService? = null
+    var service by mutableStateOf<XposedService?>(null)
+        private set
+
+    fun ensureRegistered() {
+        if (registered) return
+        registered = true
+        XposedServiceHelper.registerListener(this)
     }
 
-    private lateinit var prefs: SharedPreferences
-    private lateinit var settings: Settings
-    private var isReady by mutableStateOf(false)
+    override fun onServiceBind(service: XposedService) {
+        mainHandler.post { this.service = service }
+    }
+
+    override fun onServiceDied(service: XposedService) {
+        mainHandler.post {
+            if (this.service === service) {
+                this.service = null
+            }
+        }
+    }
+}
+
+class SettingsActivity : ComponentActivity() {
     private var currentUiMode: Int? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        mService?.let { onServiceBind(it) }
-        XposedServiceHelper.registerListener(this)
+        XposedServiceHolder.ensureRegistered()
         enableEdgeToEdge()
         currentUiMode = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
         setContent {
             Theme(applyStatusBarColor = true) {
+                val service = XposedServiceHolder.service
+                val prefs = remember(service) {
+                    service?.let {
+                        runCatching {
+                            it.getRemotePreferences("${BuildConfig.APPLICATION_ID}_preferences")
+                        }.getOrNull()
+                    }
+                }
                 SettingsScaffold(stringResource(R.string.app_name)) {
-                    if (isReady) {
-                        SettingsScreen(prefs, settings)
+                    if (prefs != null) {
+                        val settings = remember(prefs) { Settings.getInstance(prefs) }
+                        key(prefs) { SettingsScreen(prefs, settings) }
                     } else {
                         ServiceUnavailable()
                     }
@@ -84,18 +112,6 @@ class SettingsActivity : ComponentActivity(), XposedServiceHelper.OnServiceListe
         if (newUiMode != currentUiMode) {
             recreate()
         }
-    }
-
-    override fun onServiceBind(service: XposedService) {
-        mService = service
-        prefs = service.getRemotePreferences("${BuildConfig.APPLICATION_ID}_preferences")
-        settings = Settings.getInstance(prefs)
-        isReady = true
-    }
-
-    override fun onServiceDied(service: XposedService) {
-        mService = null
-        isReady = false
     }
 }
 
