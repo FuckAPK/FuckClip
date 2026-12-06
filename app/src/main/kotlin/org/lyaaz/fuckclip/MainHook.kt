@@ -1,7 +1,6 @@
 package org.lyaaz.fuckclip
 
 import android.app.AppOpsManager
-import android.content.SharedPreferences
 import android.util.Log
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedInterface.Chain
@@ -17,8 +16,8 @@ import java.lang.reflect.InvocationTargetException
 
 class MainHook : XposedModule() {
 
-    private lateinit var prefs: SharedPreferences
-    private lateinit var settings: Settings
+    @Volatile
+    private var settings: Settings? = null
 
     @Volatile
     private var isSystemServer: Boolean = false
@@ -30,8 +29,12 @@ class MainHook : XposedModule() {
         get() = apiVersion >= XposedInterface.API_102
 
     private fun initSettings() {
-        prefs = getRemotePreferences("${BuildConfig.APPLICATION_ID}_preferences")
-        settings = Settings.getInstance(prefs)
+        settings = runCatching {
+            val prefs = getRemotePreferences("${BuildConfig.APPLICATION_ID}_preferences")
+            Settings.getInstance(prefs)
+        }.onFailure {
+            log(Log.WARN, TAG, "Remote preferences unavailable", it)
+        }.getOrNull()
     }
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
@@ -102,16 +105,25 @@ class MainHook : XposedModule() {
                 registry = registry,
                 hooker = ClipboardAccessAllowedHooker(clipboardServiceClass)
             )
+            for (candidate in clipboardServiceClass.declaredMethods) {
+                if (candidate != method && candidate.name == "clipboardAccessAllowed") {
+                    runCatching { deoptimize(candidate) }
+                }
+            }
         }.onFailure {
             val level = if (it is ReflectiveOperationException) Log.WARN else Log.ERROR
             log(level, TAG, "Could not hook clipboardAccessAllowed", it)
         }.onSuccess {
             log(Log.INFO, TAG, "FC: hooked clipboardAccessAllowed")
-            hookNotification(clipboardServiceClass, registry)
+            hookNotification(clipboardServiceClass, classLoader, registry)
         }
     }
 
-    private fun hookNotification(clipboardServiceClass: Class<*>, registry: HotReloadRegistry?) {
+    private fun hookNotification(
+        clipboardServiceClass: Class<*>,
+        classLoader: ClassLoader,
+        registry: HotReloadRegistry?
+    ) {
         runCatching {
             val method = clipboardServiceClass.declaredMethods.singleOrNull {
                 if (it.name != "showAccessNotificationLocked") return@singleOrNull false
@@ -145,6 +157,21 @@ class MainHook : XposedModule() {
                 registry = registry,
                 hooker = ClipboardNotificationHooker(suppressedResult)
             )
+            // showAccessNotificationLocked is a private single-caller method invoked from
+            // ClipboardImpl.getPrimaryClip; deoptimize ClipboardImpl read entrypoints so ART
+            // AOT inlining cannot bypass either hook.
+            runCatching {
+                val implClass = Class.forName(
+                    "${clipboardServiceClass.name}\$ClipboardImpl",
+                    false,
+                    classLoader
+                )
+                for (candidate in implClass.declaredMethods) {
+                    if (candidate.name in CLIPBOARD_IMPL_CALLERS) {
+                        runCatching { deoptimize(candidate) }
+                    }
+                }
+            }
             log(Log.INFO, TAG, "FC: hooked showAccessNotificationLocked")
         }.onFailure {
             log(Log.ERROR, TAG, "Failed to hook showAccessNotificationLocked", it)
@@ -216,7 +243,6 @@ class MainHook : XposedModule() {
         // Resolve metadata once. If a ROM changes these security checks, do not install the bypass.
         private val appOpsField = serviceClass.getDeclaredField("mAppOps").apply { isAccessible = true }
         private val appOpsClass = appOpsField.type
-        private val checkPackage = appOpsClass.getMethod("checkPackage", Int::class.java, String::class.java)
         private val checkOp = appOpsClass.getMethod("checkOp", Int::class.java, Int::class.java, String::class.java)
         private val noteOp = appOpsClass.getMethod(
             "noteOp", Int::class.java, Int::class.java, String::class.java,
@@ -224,8 +250,7 @@ class MainHook : XposedModule() {
         )
 
         init {
-            if (checkPackage.returnType != Void.TYPE ||
-                checkOp.returnType != Int::class.java ||
+            if (checkOp.returnType != Int::class.java ||
                 noteOp.returnType != Int::class.java
             ) throw NoSuchMethodException("Unknown clipboard security-check signature")
         }
@@ -233,7 +258,7 @@ class MainHook : XposedModule() {
         override fun intercept(chain: Chain): Any? {
             val packageName = chain.getArg(1) as? String ?: return chain.proceed()
             // Writes, unselected packages, and unknown operations retain the entire original path.
-            if (chain.getArg(0) != OP_READ_CLIPBOARD || !settings.isEnabled(packageName)) {
+            if (chain.getArg(0) != OP_READ_CLIPBOARD || settings?.isEnabled(packageName) != true) {
                 return chain.proceed()
             }
             val service = chain.thisObject
@@ -264,7 +289,7 @@ class MainHook : XposedModule() {
     private inner class ClipboardNotificationHooker(private val suppressedResult: Any?) : Hooker {
         override fun intercept(chain: Chain): Any? {
             val packageName = chain.getArg(0) as? String ?: return chain.proceed()
-            if (settings.isEnabled(packageName)) {
+            if (settings?.isEnabled(packageName) == true) {
                 return suppressedResult
             }
             return chain.proceed()
@@ -281,5 +306,12 @@ class MainHook : XposedModule() {
         private const val MODE_ALLOWED = 0
         // Context.DEVICE_ID_INVALID in Android 14–17.
         private const val DEVICE_ID_INVALID = -1
+        private val CLIPBOARD_IMPL_CALLERS = setOf(
+            "getPrimaryClip",
+            "getPrimaryClipDescription",
+            "hasPrimaryClip",
+            "hasClipboardText",
+            "getPrimaryClipSource"
+        )
     }
 }
