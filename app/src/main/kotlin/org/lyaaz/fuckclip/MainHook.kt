@@ -3,11 +3,16 @@ package org.lyaaz.fuckclip
 import android.app.AppOpsManager
 import android.content.SharedPreferences
 import android.util.Log
+import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedInterface.Chain
+import io.github.libxposed.api.XposedInterface.HookHandle
 import io.github.libxposed.api.XposedInterface.Hooker
 import io.github.libxposed.api.XposedModule
+import io.github.libxposed.api.XposedModuleInterface.HotReloadedParam
+import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam
+import java.lang.reflect.Executable
 import java.lang.reflect.InvocationTargetException
 
 class MainHook : XposedModule() {
@@ -15,13 +20,56 @@ class MainHook : XposedModule() {
     private lateinit var prefs: SharedPreferences
     private lateinit var settings: Settings
 
-    override fun onModuleLoaded(param: ModuleLoadedParam) {
+    @Volatile
+    private var isSystemServer: Boolean = false
+
+    @Volatile
+    private var systemServerClassLoader: ClassLoader? = null
+
+    private val supportsHotReload: Boolean
+        get() = apiVersion >= XposedInterface.API_102
+
+    private fun initSettings() {
         prefs = getRemotePreferences("${BuildConfig.APPLICATION_ID}_preferences")
         settings = Settings.getInstance(prefs)
     }
 
+    override fun onModuleLoaded(param: ModuleLoadedParam) {
+        isSystemServer = param.isSystemServer
+        initSettings()
+    }
+
     override fun onSystemServerStarting(param: SystemServerStartingParam) {
-        val classLoader = param.classLoader
+        if (!isSystemServer) return
+        systemServerClassLoader = param.classLoader
+        hookSystemServer(param.classLoader, registry = null)
+    }
+
+    override fun onHotReloading(param: HotReloadingParam): Boolean {
+        if (!supportsHotReload) return false
+        val state = HashMap<String, Any?>(1)
+        state[KEY_SYSTEM_SERVER_CLASS_LOADER] = systemServerClassLoader
+        param.setSavedInstanceState(state)
+        log(Log.INFO, TAG, "FC: preparing hot reload (isSystemServer=$isSystemServer)")
+        return true
+    }
+
+    override fun onHotReloaded(param: HotReloadedParam) {
+        isSystemServer = param.isSystemServer
+        if (!supportsHotReload) return
+        initSettings()
+        val state = param.savedInstanceState as? Map<*, *>
+        systemServerClassLoader = state?.get(KEY_SYSTEM_SERVER_CLASS_LOADER) as? ClassLoader
+
+        val registry = HotReloadRegistry(param.oldHookHandles)
+        val classLoader = systemServerClassLoader
+        if (isSystemServer && classLoader != null) {
+            hookSystemServer(classLoader, registry)
+        }
+        registry.unhookRemaining(this)
+    }
+
+    private fun hookSystemServer(classLoader: ClassLoader, registry: HotReloadRegistry?) {
 
         val clipboardServiceClass = runCatching {
             Class.forName(
@@ -48,17 +96,22 @@ class MainHook : XposedModule() {
                 log(Log.WARN, TAG, "Skipping unknown clipboardAccessAllowed signature")
                 return
             }
-            hook(method).intercept(ClipboardAccessAllowedHooker(clipboardServiceClass))
+            installHook(
+                id = HOOK_ID_CLIPBOARD_ACCESS,
+                executable = method,
+                registry = registry,
+                hooker = ClipboardAccessAllowedHooker(clipboardServiceClass)
+            )
         }.onFailure {
             val level = if (it is ReflectiveOperationException) Log.WARN else Log.ERROR
             log(level, TAG, "Could not hook clipboardAccessAllowed", it)
         }.onSuccess {
             log(Log.INFO, TAG, "FC: hooked clipboardAccessAllowed")
-            hookNotification(clipboardServiceClass)
+            hookNotification(clipboardServiceClass, registry)
         }
     }
 
-    private fun hookNotification(clipboardServiceClass: Class<*>) {
+    private fun hookNotification(clipboardServiceClass: Class<*>, registry: HotReloadRegistry?) {
         runCatching {
             val method = clipboardServiceClass.declaredMethods.singleOrNull {
                 if (it.name != "showAccessNotificationLocked") return@singleOrNull false
@@ -86,10 +139,76 @@ class MainHook : XposedModule() {
                 return
             }
             val suppressedResult = if (method.returnType == Boolean::class.javaPrimitiveType) false else null
-            hook(method).intercept(ClipboardNotificationHooker(suppressedResult))
+            installHook(
+                id = HOOK_ID_CLIPBOARD_NOTIFICATION,
+                executable = method,
+                registry = registry,
+                hooker = ClipboardNotificationHooker(suppressedResult)
+            )
             log(Log.INFO, TAG, "FC: hooked showAccessNotificationLocked")
         }.onFailure {
             log(Log.ERROR, TAG, "Failed to hook showAccessNotificationLocked", it)
+        }
+    }
+
+    private fun installHook(
+        id: String,
+        executable: Executable,
+        registry: HotReloadRegistry?,
+        hooker: Hooker
+    ): HookHandle {
+        if (supportsHotReload && registry != null) {
+            val oldHandle = registry.find(id, executable)
+            if (oldHandle != null) {
+                val replaced = oldHandle.replaceHook(hooker)
+                registry.consume(id)
+                return replaced
+            }
+        }
+        val builder = hook(executable)
+        if (supportsHotReload) {
+            builder.setId(id)
+        }
+        return builder.intercept(hooker)
+    }
+
+    private class HotReloadRegistry(oldHandles: List<HookHandle>) {
+        private val remainingById = LinkedHashMap<String, HookHandle>()
+        private val remainingUnkeyed = ArrayList<HookHandle>()
+
+        init {
+            for (handle in oldHandles) {
+                val id = runCatching { handle.id }.getOrNull()
+                if (!id.isNullOrEmpty() && !remainingById.containsKey(id)) {
+                    remainingById[id] = handle
+                } else {
+                    remainingUnkeyed.add(handle)
+                }
+            }
+        }
+
+        fun find(id: String, executable: Executable): HookHandle? {
+            val existing = remainingById[id] ?: return null
+            return if (existing.executable == executable) existing else null
+        }
+
+        fun consume(id: String) {
+            remainingById.remove(id)
+        }
+
+        fun unhookRemaining(module: XposedModule) {
+            val stale = ArrayList<HookHandle>(remainingById.size + remainingUnkeyed.size)
+            stale.addAll(remainingById.values)
+            stale.addAll(remainingUnkeyed)
+            remainingById.clear()
+            remainingUnkeyed.clear()
+            for (handle in stale) {
+                runCatching {
+                    handle.unhook()
+                }.onFailure {
+                    module.log(Log.WARN, TAG, "Failed to unhook stale handle ${handle.executable}", it)
+                }
+            }
         }
     }
 
@@ -154,6 +273,9 @@ class MainHook : XposedModule() {
 
     companion object {
         private const val TAG = "FuckClip"
+        private const val KEY_SYSTEM_SERVER_CLASS_LOADER = "systemServerClassLoader"
+        private const val HOOK_ID_CLIPBOARD_ACCESS = "clipboard_access_allowed"
+        private const val HOOK_ID_CLIPBOARD_NOTIFICATION = "show_access_notification_locked"
         // Hidden AppOpsManager constant: proto_logging/stats/enums/app/enums.proto.
         private const val OP_READ_CLIPBOARD = 29
         private const val MODE_ALLOWED = 0
